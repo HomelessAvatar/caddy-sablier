@@ -13,11 +13,22 @@ permissions:
 jobs:
   check-upstream:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      caddy_updated: ${{ steps.check.outputs.caddy_updated }}
+      plugin_updated: ${{ steps.check.outputs.plugin_updated }}
+      should_build: ${{ steps.check.outputs.should_build }}
+      caddy_version: ${{ steps.check.outputs.caddy_version }}
+      plugin_version: ${{ steps.check.outputs.plugin_version }}
+      target_tag: ${{ steps.check.outputs.target_tag }}
+      target_ref: ${{ steps.check.outputs.target_ref }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          fetch-tags: true
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Python
@@ -31,7 +42,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 - << 'EOF'
-          import json, os, subprocess, urllib.request
+          import json, os, subprocess, urllib.error, urllib.request
 
           subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
           subprocess.run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], check=True)
@@ -60,6 +71,19 @@ jobs:
                   print(f"Error fetching {repo}: {e}")
                   return ""
 
+          def docker_hub_tag_exists(tag):
+              url = f"https://hub.docker.com/v2/repositories/library/caddy/tags/{tag}"
+              req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Python"})
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      return resp.status == 200
+              except urllib.error.HTTPError as e:
+                  print(f"Docker Hub tag {tag} check returned HTTP {e.code}")
+                  return False
+              except Exception as e:
+                  print(f"Error checking Docker Hub tag {tag}: {e}")
+                  return False
+
           # 1. Check Caddy (caddyserver/caddy)
           curr_caddy = ""
           if os.path.exists(".caddy-version"):
@@ -70,11 +94,17 @@ jobs:
           print(f"Current Caddy: {curr_caddy} | Upstream Caddy: {latest_caddy}")
           caddy_updated = False
           if latest_caddy and latest_caddy != curr_caddy:
-              print(f"New Caddy release detected: {latest_caddy}! Updating...")
-              with open(".caddy-version", "w") as f:
-                  f.write(latest_caddy + "\n")
-              commit_if_changed([".caddy-version"], f"ci(caddy): bump upstream Caddy to {latest_caddy}")
-              caddy_updated = True
+              clean_ver = latest_caddy.lstrip("v")
+              builder_ok = docker_hub_tag_exists(f"{clean_ver}-builder")
+              alpine_ok = docker_hub_tag_exists(f"{clean_ver}-alpine")
+              if builder_ok and alpine_ok:
+                  print(f"New Caddy release detected and Docker Hub base images are ready: {latest_caddy}! Updating...")
+                  with open(".caddy-version", "w") as f:
+                      f.write(latest_caddy + "\n")
+                  commit_if_changed([".caddy-version"], f"ci(caddy): bump upstream Caddy to {latest_caddy}")
+                  caddy_updated = True
+              else:
+                  print(f"New Caddy release {latest_caddy} detected, but Docker Hub tags not yet ready (builder={builder_ok}, alpine={alpine_ok}). Will retry next run.")
 
           # 2. Check Sablier Caddy Plugin (sablierapp/sablier-caddy-plugin)
           curr_plugin = ""
@@ -97,15 +127,103 @@ jobs:
           print(f"Informational - Upstream Sablier Core Daemon: {latest_core}")
 
           # Push changes & tags
+          pushed_sha = ""
+          created_tag = ""
           diff_origin = subprocess.check_output(["git", "log", "origin/main..HEAD"]).decode().strip()
           if diff_origin:
               existing_tags = subprocess.check_output(["git", "tag"]).decode().splitlines()
               if caddy_updated and latest_caddy not in existing_tags:
                   subprocess.run(["git", "tag", "-a", latest_caddy, "-m", f"Release {latest_caddy} (Upstream Caddy)"], check=True)
+                  created_tag = latest_caddy
 
               subprocess.run(["git", "push", "origin", "main"], check=True)
-              if caddy_updated and latest_caddy not in existing_tags:
-                  subprocess.run(["git", "push", "origin", latest_caddy], check=True)
+              if created_tag:
+                  subprocess.run(["git", "push", "origin", created_tag], check=True)
+              pushed_sha = subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
           else:
               print("Everything is up to date.")
+
+          effective_caddy = latest_caddy if caddy_updated else curr_caddy
+          effective_plugin = latest_plugin if plugin_updated else curr_plugin
+          should_build = caddy_updated or plugin_updated
+
+          gh_out = os.environ.get("GITHUB_OUTPUT", "")
+          if gh_out:
+              with open(gh_out, "a") as out:
+                  out.write(f"caddy_updated={'true' if caddy_updated else 'false'}\n")
+                  out.write(f"plugin_updated={'true' if plugin_updated else 'false'}\n")
+                  out.write(f"should_build={'true' if should_build else 'false'}\n")
+                  out.write(f"caddy_version={effective_caddy}\n")
+                  out.write(f"plugin_version={effective_plugin}\n")
+                  out.write(f"target_tag={created_tag}\n")
+                  out.write(f"target_ref={pushed_sha}\n")
           EOF
+
+  build-and-publish:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-publish.yml
+    with:
+      target_tag: ${{ needs.check-upstream.outputs.target_tag }}
+      target_ref: ${{ needs.check-upstream.outputs.target_ref }}
+
+  create-release:
+    needs: [check-upstream, build-and-publish]
+    if: needs.build-and-publish.result == 'success' && (needs.check-upstream.outputs.caddy_updated == 'true' || needs.check-upstream.outputs.plugin_updated == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      CADDY_TAG: ${{ needs.check-upstream.outputs.caddy_version }}
+      PLUGIN_VER: ${{ needs.check-upstream.outputs.plugin_version }}
+    steps:
+      - name: Create or update GitHub Release
+        run: |
+          python3 - << 'PYEOF'
+          import os, re
+
+          caddy_tag = os.environ["CADDY_TAG"]
+          plugin_ver = os.environ["PLUGIN_VER"]
+          clean_ver = caddy_tag.lstrip("v")
+
+          m = re.match(r"^(\d+\.\d+)\.\d+$", clean_ver)
+          major_minor = m.group(1) if m else ""
+
+          pull_lines = [
+              f"docker pull ghcr.io/homelessavatar/caddy-sablier:{clean_ver}",
+              f"docker pull ghcr.io/homelessavatar/caddy-sablier:{caddy_tag}",
+          ]
+          if major_minor:
+              pull_lines.append(f"docker pull ghcr.io/homelessavatar/caddy-sablier:{major_minor}")
+          pull_lines.append("docker pull ghcr.io/homelessavatar/caddy-sablier:latest")
+
+          notes = "\n".join([
+              f"Automated multi-architecture (`linux/amd64`, `linux/arm64`) Caddy image with bundled plugins.",
+              "",
+              "## Included Versions",
+              f"- **Caddy:** [{caddy_tag}](https://github.com/caddyserver/caddy/releases/tag/{caddy_tag})",
+              f"- **Sablier Caddy Plugin:** [{plugin_ver}](https://github.com/sablierapp/sablier-caddy-plugin/releases/tag/{plugin_ver})",
+              "- **Cloudflare DNS Plugin:** `github.com/caddy-dns/cloudflare`",
+              "",
+              "## Docker Pull",
+              "```bash",
+              *pull_lines,
+              "```",
+              "",
+          ])
+
+          with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes)
+          PYEOF
+
+          TITLE="Caddy ${CADDY_TAG} (Sablier ${PLUGIN_VER})"
+          if gh release view "${CADDY_TAG}" -R "${REPO}" >/dev/null 2>&1; then
+            gh release edit "${CADDY_TAG}" -R "${REPO}" --title "${TITLE}" --notes-file /tmp/release-notes.md
+          else
+            gh release create "${CADDY_TAG}" -R "${REPO}" --title "${TITLE}" --notes-file /tmp/release-notes.md --latest
+          fi
