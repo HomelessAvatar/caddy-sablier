@@ -35,3 +35,11 @@ services:
     environment:
       - TZ=Europe/Istanbul
 ```
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) © [HomelessAvatar](https://github.com/HomelessAvatar).
+
+- [Caddy](https://github.com/caddyserver/caddy) — Apache-2.0
+- [Sablier Caddy Plugin](https://github.com/sablierapp/sablier-caddy-plugin) — AGPL-3.0
+- [caddy-dns/cloudflare](https://github.com/caddy-dns/cloudflare) — Apache-2.0
